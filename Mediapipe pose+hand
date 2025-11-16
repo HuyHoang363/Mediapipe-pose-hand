@@ -1,0 +1,173 @@
+import cv2
+import mediapipe as mp
+import numpy as np
+import time
+
+# ================================ INIT ================================
+mp_hands = mp.solutions.hands
+mp_pose = mp.solutions.pose
+mp_drawing = mp.solutions.drawing_utils
+
+hands_detector = mp_hands.Hands(
+    max_num_hands=2,
+    min_detection_confidence=0.9,
+    min_tracking_confidence=0.7
+)
+
+pose_detector = mp_pose.Pose(
+    static_image_mode=False,
+    model_complexity=1,
+    min_detection_confidence=0.7,
+    min_tracking_confidence=0.7
+)
+
+# ================================ HELPERS ================================
+def calculate_angle(a, b, c):
+    a, b, c = np.array(a), np.array(b), np.array(c)
+    radians = np.arctan2(c[1]-b[1], c[0]-b[0]) - np.arctan2(a[1]-b[1], a[0]-b[0])
+    angle = np.abs(radians * 180.0 / np.pi)
+    return angle if angle <= 180 else 360 - angle
+
+def count_fingers(hand_landmarks, hand_label):
+    tips = [
+        mp_hands.HandLandmark.INDEX_FINGER_TIP,
+        mp_hands.HandLandmark.MIDDLE_FINGER_TIP,
+        mp_hands.HandLandmark.RING_FINGER_TIP,
+        mp_hands.HandLandmark.PINKY_TIP
+    ]
+    count = sum(
+        1 for tip in tips
+        if hand_landmarks.landmark[tip].y < hand_landmarks.landmark[tip - 2].y
+    )
+    thumb_tip_x = hand_landmarks.landmark[mp_hands.HandLandmark.THUMB_TIP].x
+    thumb_mcp_x = hand_landmarks.landmark[mp_hands.HandLandmark.THUMB_MCP].x
+    if (hand_label == "Right" and thumb_tip_x < thumb_mcp_x) or \
+       (hand_label == "Left" and thumb_tip_x > thumb_mcp_x):
+        count += 1
+    return count
+
+def get_hand_command(finger_count):
+    if finger_count == 5:
+        return "STOP"
+    elif finger_count == 0:
+        return "RUN"
+    return "NONE"
+
+def pose_command(landmarks):
+    try:
+        r_hip = [landmarks[mp_pose.PoseLandmark.RIGHT_HIP.value].x,
+                 landmarks[mp_pose.PoseLandmark.RIGHT_HIP.value].y]
+        r_sh = [landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].x,
+                landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value].y]
+        r_el = [landmarks[mp_pose.PoseLandmark.RIGHT_ELBOW.value].x,
+                landmarks[mp_pose.PoseLandmark.RIGHT_ELBOW.value].y]
+        r_wr = [landmarks[mp_pose.PoseLandmark.RIGHT_WRIST.value].x,
+                landmarks[mp_pose.PoseLandmark.RIGHT_WRIST.value].y]
+
+        l_hip = [landmarks[mp_pose.PoseLandmark.LEFT_HIP.value].x,
+                 landmarks[mp_pose.PoseLandmark.LEFT_HIP.value].y]
+        l_sh = [landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value].x,
+                landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value].y]
+        l_el = [landmarks[mp_pose.PoseLandmark.LEFT_ELBOW.value].x,
+                landmarks[mp_pose.PoseLandmark.LEFT_ELBOW.value].y]
+        l_wr = [landmarks[mp_pose.PoseLandmark.LEFT_WRIST.value].x,
+                landmarks[mp_pose.PoseLandmark.LEFT_WRIST.value].y]
+
+        r_sh_angle = calculate_angle(r_hip, r_sh, r_el)
+        r_el_angle = calculate_angle(r_sh, r_el, r_wr)
+        l_sh_angle = calculate_angle(l_hip, l_sh, l_el)
+        l_el_angle = calculate_angle(l_sh, l_el, l_wr)
+
+        # RUN: vai 60-110, khuỷu 160-180
+        if ((60 <= r_sh_angle <= 110 and 160 <= r_el_angle <= 180) or
+            (60 <= l_sh_angle <= 110 and 160 <= l_el_angle <= 180)):
+            return "RUN", (r_sh_angle, r_el_angle, l_sh_angle, l_el_angle)
+        # STOP: vai 150-180, khuỷu 155-180
+        elif ((150 <= r_sh_angle <= 180 and 155 <= r_el_angle <= 180) or
+              (150 <= l_sh_angle <= 180 and 155 <= l_el_angle <= 180)):
+            return "STOP", (r_sh_angle, r_el_angle, l_sh_angle, l_el_angle)
+        return "NONE", (r_sh_angle, r_el_angle, l_sh_angle, l_el_angle)
+    except:
+        return "NONE", (0,0,0,0)
+
+# ================================ MAIN LOOP ================================
+cap = cv2.VideoCapture(0)
+cv2.namedWindow('Robot Mapping', cv2.WINDOW_NORMAL)
+cv2.resizeWindow('Robot Mapping', 1280, 960)
+
+main_command = "NONE"
+confirmed_command = ""
+last_state = "NONE"
+start_time = None
+command_hold_time = 2.0
+
+while cap.isOpened():
+    ret, frame = cap.read()
+    if not ret:
+        continue
+    frame = cv2.flip(frame, 1)
+    image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    image_rgb.flags.writeable = False
+
+    detected_command = "NONE"
+    r_sh = r_el = l_sh = l_el = 0
+
+    # ------------------ HANDS ------------------
+    hands_result = hands_detector.process(image_rgb)
+    if hands_result.multi_hand_landmarks and hands_result.multi_handedness:
+        for idx, hand_landmarks in enumerate(hands_result.multi_hand_landmarks):
+            hand_label = hands_result.multi_handedness[idx].classification[0].label
+            mp_drawing.draw_landmarks(frame, hand_landmarks, mp_hands.HAND_CONNECTIONS)
+            fingers = count_fingers(hand_landmarks, hand_label)
+            cmd = get_hand_command(fingers)
+            if cmd != "NONE":
+                detected_command = cmd
+            cv2.putText(frame, f"{hand_label} Fingers: {fingers} => {cmd}",
+                        (10, 110 + idx*30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,255,0), 2)
+
+    # ------------------ POSE ------------------
+    if detected_command == "NONE":
+        image_rgb.flags.writeable = True  # cần để Pose detect đúng
+        pose_result = pose_detector.process(image_rgb)
+        if pose_result.pose_landmarks:
+            cmd, angles = pose_command(pose_result.pose_landmarks.landmark)
+            r_sh, r_el, l_sh, l_el = angles
+            detected_command = cmd
+            mp_drawing.draw_landmarks(frame, pose_result.pose_landmarks, mp_pose.POSE_CONNECTIONS)
+
+    # ------------------ DISPLAY ------------------
+    cv2.putText(frame, f"Right Shoulder: {r_sh:.1f}", (900,50),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
+    cv2.putText(frame, f"Right Elbow: {r_el:.1f}", (900,80),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
+    cv2.putText(frame, f"Left Shoulder: {l_sh:.1f}", (900,110),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
+    cv2.putText(frame, f"Left Elbow: {l_el:.1f}", (900,140),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
+
+    # ------------------ HOLD LOGIC ------------------
+    now = time.time()
+    if detected_command != last_state:
+        last_state = detected_command
+        start_time = now
+        confirmed_command = ""
+    if detected_command in ["RUN","STOP"]:
+        elapsed = now - start_time
+        countdown = max(0, command_hold_time - elapsed)
+        cv2.putText(frame, f"Holding: {countdown:.1f}s", (10,80),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,255,255), 2)
+        if elapsed >= command_hold_time:
+            confirmed_command = detected_command
+
+    if confirmed_command in ["RUN","STOP"]:
+        main_command = confirmed_command
+
+    cv2.putText(frame, f"Action: {main_command}", (10,50),
+                cv2.FONT_HERSHEY_SIMPLEX, 1, (0,255,255), 2)
+
+    cv2.imshow('Robot Mapping', frame)
+    if cv2.waitKey(10) & 0xFF == ord('q'):
+        break
+
+cap.release()
+cv2.destroyAllWindows()
